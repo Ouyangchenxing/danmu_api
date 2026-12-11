@@ -9,6 +9,8 @@ import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 
+const WEB_SEARCH_KEY = "8a4af424bd714be5b2baacbe3cf5bbbe0131effeb92e99356ef1662884558f28";
+
 // =====================
 // 获取埋堆堆弹幕
 // =====================
@@ -63,17 +65,36 @@ class MaiduiduiSource extends BaseSource {
     };
   }
 
+  // vodType 数字到类型名的映射（埋堆堆搜索接口已不返回 typeName 字符串，改用 vodType 数字）。
+  // 按埋堆堆旧接口的 typeName 分类约定解释：0=剧集(正剧，多集), 1=电影, 2=综艺，3=短视频/花絮。
+  // materialName 是题材标签（如“奇幻”“警匪”），不作为剧集/电影/综艺类型使用。
+  static get VOD_TYPE_MAP() {
+    return { 0: "剧集", 1: "电影", 2: "综艺" };
+  }
+
+  getWebSearchPayload(keyword) {
+    const time = Date.now();
+    return {
+      time,
+      sign: md5(`time:${time}|privateKey:${WEB_SEARCH_KEY}|data:keyWord=${keyword}&`),
+      data: { keyWord: keyword },
+      reqEncrypt: 0,
+      respEncrypt: 0,
+    };
+  }
+
   async search(keyword) {
     try {
-      const urlSuffix = "/searchApi/search/getAllSearchResult4820.action";
-      const searchUrl = `${this.domain}${urlSuffix}`;
-      const dataBody = {
-        "keyWord": keyword
-      };
+      const searchUrl = "https://www.mddcloud.com.cn/oweApi/search/searchAllResultNew";
 
-      const response = await httpPost(searchUrl, JSON.stringify(this.getPlayload(urlSuffix, dataBody)), {
-        headers: this.headers
+      const response = await httpPost(searchUrl, JSON.stringify(this.getWebSearchPayload(keyword)), {
+        headers: {
+          "Content-Type": "application/json"
+        }
       });
+
+      const status = Number(response?.statusCode ?? response?.status ?? 200);
+      if (status >= 400) throw new Error(`搜索 HTTP ${status}`);
 
       if (!response || !response.data) {
         log("info", "[maiduidui] 搜索响应为空");
@@ -81,20 +102,40 @@ class MaiduiduiSource extends BaseSource {
       }
 
       const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
+      if (data?.msgType !== 0) {
+        throw new Error(`搜索失败 (msgType=${data?.msgType}): ${data?.msg || "未知错误"}`);
+      }
+      if (!Array.isArray(data?.data?.searchResultList)) {
+        throw new Error("搜索响应缺少有效的 searchResultList 数组");
+      }
+      if (data.data.searchResultList.length === 0) {
+        log("info", `[maiduidui] 上游搜索返回空 searchResultList (HTTP ${status}, msgType=0)`);
+        return [];
+      }
 
       const animes = [];
-      const typeList = data?.data;
+      const typeList = data.data.searchResultList;
       for (const typeItem of typeList) {
-        if (typeItem?.typeName === "剧集" || typeItem?.typeName === "电影" || typeItem?.typeName === "综艺") {
-          for (const vodItem of typeItem?.vodList) {
-            animes.push({
-              name: vodItem.name,
-              type: typeItem.typeName,
-              year: vodItem.yearName,
-              img: vodItem.downImage,
-              url: vodItem.uuid
-            });
-          }
+        const vodList = Array.isArray(typeItem?.resultData) ? typeItem.resultData : [];
+        for (const vodItem of vodList) {
+          if (!vodItem?.name || !vodItem?.uuid) continue;
+
+          if (typeof vodItem.vodType !== "number"
+            && (typeof vodItem.vodType !== "string" || !vodItem.vodType.trim())) continue;
+          const vodType = Number(vodItem.vodType);
+          // 仅保留映射表中的正剧、电影和综艺；未收录的类型（如短视频/花絮 3）直接过滤。
+          if (!Number.isInteger(vodType) || !Object.prototype.hasOwnProperty.call(MaiduiduiSource.VOD_TYPE_MAP, vodType)) continue;
+
+          // materialName 是题材标签（如“警匪”“奇幻”），资源类型统一由 vodType 映射。
+          const typeName = MaiduiduiSource.VOD_TYPE_MAP[vodType];
+
+          animes.push({
+            name: vodItem.name,
+            type: typeName,
+            year: vodItem.yearName || null,
+            img: vodItem.downImage,
+            url: vodItem.uuid
+          });
         }
       }
 
@@ -246,10 +287,12 @@ class MaiduiduiSource extends BaseSource {
           }
 
           if (links.length > 0) {
+            // 新搜索接口不再返回 yearName，year 可能为 null；为 null 时标题不显示年份括号
+            const yearPart = anime.year ? `(${anime.year})` : '';
             let transformedAnime = {
               animeId: convertToAsciiSum(anime.url),
               bangumiId: anime.url,
-              animeTitle: `${anime.name}(${anime.year})【${anime.type}】from maiduidui`,
+              animeTitle: `${anime.name}${yearPart}【${anime.type}】from maiduidui`,
               type: anime.type,
               typeDescription: anime.type,
               imageUrl: anime.img,
