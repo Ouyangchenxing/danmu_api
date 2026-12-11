@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  workflows: write
 
 jobs:
   sync:
@@ -30,32 +29,27 @@ jobs:
           git fetch upstream
           git checkout main
 
-          # 上游经常改动自己的 workflow 文件；冲突时一律采用上游版本，避免每天同步都失败。
-          # 其他文件若冲突则直接失败，避免静默丢失上游代码更新。
-          if git merge upstream/main --no-edit; then
-            echo "merge upstream/main succeeded"
-          else
-            echo "merge had conflicts, resolving workflow files with upstream version"
-            conflicts=$(git diff --name-only --diff-filter=U)
+          # GITHUB_TOKEN 没有 workflow 文件的写权限，推送 .github/workflows 变更会被 GitHub 拒绝。
+          # 这里同步业务代码，但把 workflow 目录恢复成 fork 自己的版本，避免该限制。
+          # 合并停在不提交状态，等恢复 workflow 后再一次性提交。
+          git merge --no-commit --no-ff upstream/main || true
+
+          git restore --source=HEAD --staged --worktree .github/workflows/ || {
+            echo "::error::Failed to restore workflow files"
+            exit 1
+          }
+
+          conflicts=$(git diff --name-only --diff-filter=U)
+          if [ -n "$conflicts" ]; then
+            echo "::error::Conflicts outside .github/workflows:"
             echo "$conflicts"
-            bad=0
-            while IFS= read -r f; do
-              [ -z "$f" ] && continue
-              case "$f" in
-                .github/workflows/*)
-                  git checkout --theirs -- "$f" || git rm -f -- "$f"
-                  ;;
-                *)
-                  bad=1
-                  ;;
-              esac
-            done <<< "$conflicts"
-            if [ "$bad" -ne 0 ]; then
-              echo "::error::Conflicts outside .github/workflows, aborting"
-              exit 1
-            fi
-            git add -A .github/workflows/
-            git commit --no-edit
+            exit 1
+          fi
+
+          if [ -f .git/MERGE_HEAD ] || ! git diff --cached --quiet; then
+            git commit --no-edit -m "Merge upstream/main (keep fork workflows)"
+          else
+            echo "Already up to date"
           fi
 
       - name: Push changes
